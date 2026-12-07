@@ -8,8 +8,8 @@ Status legend: ✅ ported · 🔁 replaced by a different (documented) approach 
 |---|---|---|
 | `Element.f90::ElemEqn` | `beam.element_residual` | ✅ same equations (left/right half-element + kinematics) |
 | `Element.f90::ElemJacobian`, `ElemMass` (~600 lines of hand derivatives) | `beam.tangent_matrices` = `jax.jacfwd` | 🔁 exact AD; also linearises the aero terms GEBTAero approximated (`Jdir_lift`, `Jalpha_THETA`) |
-| `System.f90`, `Member.f90` (sparse assembly, point conditions) | `beam.residual` | 🔁 dense vectorised assembly (`vmap`), clamped root / loaded tip |
-| `PrescribedCondition.f90` follower loads | `FlightCondition.tip_follower` | ✅ tip loads; ⏳ general prescribed DOFs at intermediate key points |
+| `System.f90`, `Member.f90` (sparse assembly, point conditions) | `beam.residual`, `BeamModel.with_branch` | 🔁 dense vectorised assembly (`vmap`), clamped root, beams joined at nodes (tree), rigid joints or hinges with a spring; ⏳ closed loops of beams |
+| `PrescribedCondition.f90` follower loads | `FlightCondition.tip_follower`, `node_force`, `node_moment`, `BeamModel.with_bar` | ✅ tip loads, dead forces and moments at any node, pin-ended bars to fixed points or between nodes; ⏳ general prescribed DOFs at intermediate key points |
 | `GlobalDataFun.f90::DirCosineTRodrigues`, `CT_THETA` | `rotations.rotation_rodrigues` (+ `jax.jvp`) | ✅ |
 | `GlobalDataFun.f90::Peters, MatA, VecB, VecC` | `aerodynamics.peters_constants` | ✅ |
 | `SolveMumps.f90` Newton–Raphson | `solvers.solve_static` | 🔁 Newton in `lax.while_loop`, wrapped in `lax.custom_root` (implicit differentiation) |
