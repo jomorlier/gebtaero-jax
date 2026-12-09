@@ -105,7 +105,7 @@ The tracking adjoint is checked against the left/right-eigenvector formula (1e-7
 
 ```bash
 pip install -e ".[dev]"     # jax, numpy, scipy, matplotlib (+ pytest, jupyter for dev)
-pytest -n auto              # 39 tests
+pytest -n auto              # 58 tests
 ```
 
 64-bit floats are enabled on import (`jax_enable_x64`). CPU is the expected target; systems are small and dense.
@@ -129,11 +129,11 @@ pytest -n auto              # 39 tests
 
 ```
 src/gebtaero_jax/
-  beam.py           GEBT mixed-formulation residual (element + system), FlightCondition
+  beam.py           GEBT mixed-formulation residual (element + system), FlightCondition, node loads, bars, element end loads
   aerodynamics.py   2D strip models (steady, quasi-steady, Wagner, Peters), Prandtl–Glauert
   cross_section.py  flexibility / mass matrices, CLT composite plate
   materials.py      isotropic & orthotropic materials, plies, laminates (ABD)
-  wing.py           Frame, WingSection, Wing -> BeamModel discretisation, Aero enum
+  wing.py           Frame, WingSection, Wing -> BeamModel discretisation, branches and hinges, Aero enum
   solvers.py        static (custom_root), modal, transient simulation
   stability.py      flutter/divergence search, V-g sweeps, eigenvalue & critical-speed gradients
   coupled.py        generic CoupledModel framework (Aeroelasticity.jl)
@@ -149,7 +149,7 @@ examples/
   data/             goland.dat (GEBTAero), pazy/ (AePW3-LDWG data and reference results, see its README)
 docs/               MAPPING.md (source projects -> code), CONVENTIONS.md (frames and signs), figures/
 notebooks/          01-10, executed, with outputs
-tests/              pytest suite (39 tests)
+tests/              pytest suite (58 tests)
 ```
 
 See [`docs/MAPPING.md`](docs/MAPPING.md) for a line-by-line mapping of every source project onto this package,

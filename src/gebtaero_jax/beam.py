@@ -48,10 +48,13 @@ class FlightCondition:
     alpha : aircraft angle of attack (rad)
     beta : aircraft side-slip angle (rad)
     gravity : gravitational acceleration (m/s^2), 0 disables gravity
+    gravity_axis : unit direction of gravity in frame a; None for ``z_a`` (down)
     omega_a : angular velocity of frame ``a`` (rad/s, frame a)
     v_a : linear velocity of the root/frame ``a`` (m/s, frame a)
     tip_force, tip_moment : dead loads applied at the tip (frame a)
     dist_force, dist_moment : uniform dead loads per unit span (frame a)
+    node_force, node_moment : dead loads at the nodes after the root, shape ``(n_el, 3)`` each (frame a); the last
+        row is the tip. None for no such loads
     load_factor : multiplies gravity, air density and applied loads (continuation)
     speed_of_sound : enables the Prandtl-Glauert correction when > 0
     tip_follower : if True the tip loads are follower loads given in the tip
@@ -63,12 +66,15 @@ class FlightCondition:
     alpha: float = 0.0
     beta: float = 0.0
     gravity: float = 0.0
+    gravity_axis: jnp.ndarray = None  # type: ignore[assignment]
     omega_a: jnp.ndarray = None  # type: ignore[assignment]
     v_a: jnp.ndarray = None  # type: ignore[assignment]
     tip_force: jnp.ndarray = None  # type: ignore[assignment]
     tip_moment: jnp.ndarray = None  # type: ignore[assignment]
     dist_force: jnp.ndarray = None  # type: ignore[assignment]
     dist_moment: jnp.ndarray = None  # type: ignore[assignment]
+    node_force: jnp.ndarray = None  # type: ignore[assignment]
+    node_moment: jnp.ndarray = None  # type: ignore[assignment]
     load_factor: float = 1.0
     speed_of_sound: float = 0.0
     tip_follower: bool = static_field(default=False)
@@ -77,6 +83,8 @@ class FlightCondition:
         for name in ("omega_a", "v_a", "tip_force", "tip_moment", "dist_force", "dist_moment"):
             if getattr(self, name) is None:
                 object.__setattr__(self, name, jnp.zeros(3))
+        if self.gravity_axis is None:
+            object.__setattr__(self, "gravity_axis", jnp.array([0.0, 0.0, 1.0]))
 
     @property
     def flow_direction(self) -> jnp.ndarray:
@@ -97,7 +105,9 @@ _PETERS = aerodynamics.peters_constants(6)
 # element
 # --------------------------------------------------------------------------------------
 def _unit(v):
-    return v / jnp.linalg.norm(v)
+    """Unit vector; zero for a zero vector (a strip along the flow has no lift direction)."""
+    n2 = jnp.dot(v, v)
+    return jnp.where(n2 > 0, v / jnp.sqrt(jnp.where(n2 > 0, n2, 1.0)), 0.0)
 
 
 def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
@@ -151,7 +161,7 @@ def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
     g = fl.gravity * lf
     mu = mass[0, 0]
     r_cg = CTCab @ jnp.array([0.0, mass[2, 3], mass[0, 4]]) / mu
-    f_g = hL * mu * g * jnp.array([0.0, 0.0, 1.0])  # z_a points down
+    f_g = hL * mu * g * fl.gravity_axis
     f_ext = f_ext + f_g
     m_ext = m_ext + jnp.cross(r_cg, f_g)
 
@@ -209,14 +219,64 @@ def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
 # system
 # --------------------------------------------------------------------------------------
 def split_state(model: BeamModel, x: jnp.ndarray):
-    """Return ``(root(6), elements(n_el, ne), tip(6))`` views of a state vector."""
+    """Return ``(root(6), elements(n_el, ne), tip(6))`` views of a state vector (tip: the first free end)."""
     ne = model.n_elem_dof
     n = model.n_el
-    return x[:6], x[6 : 6 + n * ne].reshape(n, ne), x[6 + n * ne :]
+    return x[:6], x[6 : 6 + n * ne].reshape(n, ne), x[6 + n * ne : 12 + n * ne]
+
+
+def free_ends(model: BeamModel, x: jnp.ndarray):
+    """Displacements and Rodrigues rotations of the free ends, ``(n_free, 6)``, in the order of ``model.free_nodes``."""
+    return x[6 + model.n_el * model.n_elem_dof :].reshape(-1, 6)
+
+
+def _hinge_frame(model: BeamModel, i: int, th_node, th_end):
+    """Hinge axis and two normals carried by the node, the axis and the first normal carried by the hinged end."""
+    h = model.hinge_axis[i]
+    e1 = jnp.cross(h, jnp.where(jnp.abs(h[0]) < 0.9, jnp.array([1.0, 0.0, 0.0]), jnp.array([0.0, 1.0, 0.0])))
+    e1 = e1 / jnp.linalg.norm(e1)
+    Cn, Ce = rotation_rodrigues(th_node), rotation_rodrigues(th_end)
+    return Cn @ h, Cn @ e1, Cn @ jnp.cross(h, e1), Ce @ h, Ce @ e1
+
+
+def _hinge(model: BeamModel, i: int, end_in, end_out):
+    """Six equations of hinge ``i``: equal displacements, the hinge axis shared by both sides, and the moment about
+    it carried by the hinged end equal to the spring moment ``hinge_k`` x angle."""
+    hn, a1, a2, he, b1 = _hinge_frame(model, i, end_in[3:], -end_out[9:12])
+    angle = jnp.arctan2(jnp.dot(a2, b1), jnp.dot(a1, b1))
+    turn = jnp.stack([jnp.dot(a1, he), jnp.dot(a2, he), jnp.dot(hn, end_out[3:6]) - model.hinge_k[i] * angle])
+    return jnp.concatenate([end_in[:3] + end_out[6:9], turn])
+
+
+def _node_equations(model: BeamModel, x, L, R, load, Ft, Mt):
+    """Equations at the nodes of a branched model, in node order.
+
+    Root: the reaction balances every element that starts there, and those elements start with zero displacement.
+    Other nodes: balance of the incoming end, the outgoing ends and the loads; then one continuity block per outgoing
+    end (rigid joint or hinge), and the free-end unknowns where no element starts.
+    """
+    n = model.n_el
+    out = [[e for e in range(n) if model.start[e] == j] for j in range(n + 1)]
+    free = {j: i for i, j in enumerate(model.free_nodes)}
+    hinged = {e: i for i, e in enumerate(model.hinge)}
+    tips = free_ends(model, x)
+    rows = [sum(L[e][:6] for e in out[0]) - x[:6]]
+    rows += [_hinge(model, hinged[e], jnp.zeros(6), L[e]) if e in hinged else L[e][6:] for e in out[0]]
+    for j in range(1, n + 1):
+        eq = R[j - 1][:6] + sum((L[e][:6] for e in out[j]), jnp.zeros(6))
+        if load is not None:
+            eq = eq + load[j - 1]
+        if j == model.free_nodes[0]:
+            eq = eq + jnp.concatenate([Ft, Mt])
+        rows.append(eq)
+        if j in free:
+            rows.append(R[j - 1][6:] - tips[free[j]])
+        rows += [_hinge(model, hinged[e], R[j - 1][6:], L[e]) if e in hinged else R[j - 1][6:] + L[e][6:] for e in out[j]]
+    return jnp.concatenate(rows)
 
 
 def residual(x: jnp.ndarray, xdot: jnp.ndarray, model: BeamModel, flight: FlightCondition) -> jnp.ndarray:
-    """Full aeroelastic residual ``R(x, xdot)`` (root clamped, tip loaded)."""
+    """Full aeroelastic residual ``R(x, xdot)`` (root clamped; loads at the nodes, bars, branches and hinges)."""
     ns = model.n_states
     root, E, tip = split_state(model, x)
     _, Ed, _ = split_state(model, xdot)
@@ -230,13 +290,52 @@ def residual(x: jnp.ndarray, xdot: jnp.ndarray, model: BeamModel, flight: Flight
     lf = flight.load_factor
     Ft, Mt = lf * flight.tip_force, lf * flight.tip_moment
     if flight.tip_follower:
-        Ctip = rotation_rodrigues(tip[3:]) @ model.Cab[-1]
+        Ctip = rotation_rodrigues(tip[3:]) @ model.Cab[model.free_nodes[0] - 1]
         Ft, Mt = Ctip @ Ft, Ctip @ Mt
 
+    load = None
+    if flight.node_force is not None or flight.node_moment is not None or model.bar_node:
+        load = jnp.zeros((model.n_el, 6))  # force and moment at the nodes after the root
+        if flight.node_force is not None:
+            load = load.at[:, :3].add(lf * flight.node_force)
+        if flight.node_moment is not None:
+            load = load.at[:, 3:].add(lf * flight.node_moment)
+        if model.bar_node:
+            force, moment, _ = bar_forces(model, x)
+            load = load.at[jnp.asarray(model.bar_node) - 1].add(jnp.concatenate([force, moment], axis=1))
+            for i, far in enumerate(model.bar_to):  # far end on another node: the opposite force there
+                if far:
+                    load = load.at[far - 1, :3].add(-force[i])
+    if model.start:
+        return jnp.concatenate([_node_equations(model, x, L, R, load, Ft, Mt), I.ravel()])
     eq_root = L[0] + jnp.concatenate([-root, jnp.zeros(6)])  # clamped: u = theta = 0
     eq_mid = R[:-1] + L[1:]
     eq_tip = R[-1] + jnp.concatenate([Ft, Mt, -tip])
+    if load is not None:
+        eq_mid = eq_mid.at[:, :6].add(load[:-1])
+        eq_tip = eq_tip.at[:6].add(load[-1])
     return jnp.concatenate([eq_root, eq_mid.ravel(), eq_tip, I.ravel()])
+
+
+def element_end_loads(model: BeamModel, x: jnp.ndarray, flight: FlightCondition):
+    """Force and moment carried across the start and the end of every element of a static solution: the resultant of
+    the loads beyond that end, towards the free ends, the moment taken about that end.
+
+    Returns ``(start, end)``, each ``(n_el, 6)`` = (F1, F2, F3, M1, M2, M3) in the element's deformed section axes
+    (``x_b`` along the beam: F1 axial, M1 torsion). These are the end terms of the element equations, so at every node
+    the incoming end balances the outgoing starts and the node loads.
+    """
+    ns = model.n_states
+    _, E, _ = split_state(model, x)
+    el = (
+        model.dL, model.Cab, model.coord, model.flex, model.minv, model.mass, model.chord, model.a,
+        model.a0, model.alpha0, model.cm0, model.cd0, model.damping,
+    )
+    elem = partial(element_residual, aero=model.aero, ns=ns)
+    L, R, _ = jax.vmap(elem, in_axes=(0, 0, 0, None))(E, jnp.zeros_like(E), el, flight)
+    C = jax.vmap(lambda xe, Cab: rotation_rodrigues(xe[3:6]) @ Cab)(E, model.Cab)  # deformed section axes, frame a
+    local = jax.vmap(lambda c, v: jnp.concatenate([c.T @ v[:3], c.T @ v[3:6]]))
+    return local(C, L[:, :6]), local(C, -R[:, :6])
 
 
 def tangent_matrices(x: jnp.ndarray, model: BeamModel, flight: FlightCondition):
@@ -254,9 +353,9 @@ def zero_state(model: BeamModel) -> jnp.ndarray:
 # --------------------------------------------------------------------------------------
 # post-processing helpers
 # --------------------------------------------------------------------------------------
-def node_displacements(model: BeamModel, x: jnp.ndarray):
-    """Nodal displacements and Rodrigues rotations (``n_el + 1`` nodes, frame a)."""
-    _, E, tip = split_state(model, x)
+def _ends(model: BeamModel, x: jnp.ndarray):
+    """Displacement and rotation at the start and at the end of every element: ``u0, th0, u1, th1``, each ``(n_el, 3)``."""
+    _, E, _ = split_state(model, x)
 
     def ends(xe, dL, Cab, flex):
         th = xe[3:6]
@@ -269,22 +368,59 @@ def node_displacements(model: BeamModel, x: jnp.ndarray):
         dth = t + 0.5 * jnp.cross(th, t) + 0.25 * th * jnp.dot(th, t)
         return xe[0:3] - du, th - dth, xe[0:3] + du, th + dth
 
-    u0, t0, u1, t1 = jax.vmap(ends)(E, model.dL, model.Cab, model.flex)
+    return jax.vmap(ends)(E, model.dL, model.Cab, model.flex)
+
+
+def node_displacements(model: BeamModel, x: jnp.ndarray):
+    """Nodal displacements and Rodrigues rotations (``n_el + 1`` nodes, frame a)."""
+    _, _, u1, t1 = _ends(model, x)
+    if model.start:  # branched: every node after the root is the end of one element
+        return jnp.concatenate([jnp.zeros((1, 3)), u1]), jnp.concatenate([jnp.zeros((1, 3)), t1])
+    tip = split_state(model, x)[2]
     u_nodes = jnp.concatenate([jnp.zeros((1, 3)), u1[:-1], tip[None, :3]])
     th_nodes = jnp.concatenate([jnp.zeros((1, 3)), t1[:-1], tip[None, 3:]])
     return u_nodes, th_nodes
 
 
+def hinge_angles(model: BeamModel, x: jnp.ndarray):
+    """Turn of every hinged element about its hinge axis, relative to the node that carries it (rad)."""
+    _, t0, _, t1 = _ends(model, x)
+    out = []
+    for i, e in enumerate(model.hinge):
+        j = model.start[e]
+        _, a1, a2, _, b1 = _hinge_frame(model, i, t1[j - 1] if j else jnp.zeros(3), t0[e])
+        out.append(jnp.arctan2(jnp.dot(a2, b1), jnp.dot(a1, b1)))
+    return jnp.stack(out)
+
+
 def node_positions(model: BeamModel, x: jnp.ndarray | None = None):
     """Undeformed (``x=None``) or deformed nodal positions in frame ``a``."""
-    pts = [model.root]
-    for i in range(model.n_el):
-        pts.append(pts[-1] + model.dL[i] * model.Cab[i][:, 0])
-    pts = jnp.stack(pts)
+    pts = model.node_p0()
     if x is None:
         return pts
     u, _ = node_displacements(model, x)
     return pts + u
+
+
+def bar_forces(model: BeamModel, x: jnp.ndarray):
+    """Loads of the pin-ended bars on their nodes and the bar tensions (see :meth:`BeamModel.with_bar`).
+
+    Returns ``(force (m, 3), moment about the node (m, 3), tension (m,))`` in frame a, N and N m; the tension is
+    ``k`` x (current length - undeformed length), negative in compression, along the current line of the bar.
+    A bar whose far end is another node (``bar_to``) pulls that node with the opposite force.
+    """
+    nodes = jnp.asarray(model.bar_node)
+    pts = model.node_p0()
+    p0 = pts[nodes]
+    u, th = node_displacements(model, x)
+    arm = jax.vmap(lambda t, r: rotation_rodrigues(t) @ r)(th[nodes], model.bar_arm)  # node to attachment, deformed
+    far0 = jnp.stack([pts[t] if t else model.bar_anchor[i] for i, t in enumerate(model.bar_to)])
+    far = jnp.stack([pts[t] + u[t] if t else model.bar_anchor[i] for i, t in enumerate(model.bar_to)])
+    d = p0 + u[nodes] + arm - far
+    length = jnp.linalg.norm(d, axis=1)
+    tension = model.bar_k * (length - jnp.linalg.norm(p0 + model.bar_arm - far0, axis=1))
+    force = -(tension / length)[:, None] * d
+    return force, jnp.cross(arm, force), tension
 
 
 def convert_state(x: jnp.ndarray, model_from: BeamModel, model_to: BeamModel) -> jnp.ndarray:
@@ -292,7 +428,8 @@ def convert_state(x: jnp.ndarray, model_from: BeamModel, model_to: BeamModel) ->
 
     Structural unknowns are copied; aerodynamic states are dropped or set to zero.
     """
-    root, E, tip = split_state(model_from, x)
+    root, E, _ = split_state(model_from, x)
+    tip = free_ends(model_from, x).ravel()
     ns = model_to.n_states
     Es = E[:, :18]
     if ns:

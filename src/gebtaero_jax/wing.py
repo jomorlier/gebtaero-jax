@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import IntEnum
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -123,10 +124,22 @@ class BeamModel:
     cm0: jnp.ndarray = None  # type: ignore[assignment]
     cd0: jnp.ndarray = None  # type: ignore[assignment]
     damping: jnp.ndarray = None  # type: ignore[assignment]  # (n,6)
+    bar_anchor: jnp.ndarray = None  # type: ignore[assignment]  # (m,3) fixed ends of the bars, frame a
+    bar_arm: jnp.ndarray = None  # type: ignore[assignment]  # (m,3) node to attachment point, undeformed, frame a
+    bar_k: jnp.ndarray = None  # type: ignore[assignment]  # (m,) axial stiffness E A / L (N/m)
+    hinge_axis: jnp.ndarray = None  # type: ignore[assignment]  # (h,3) hinge axes, undeformed, frame a
+    hinge_k: jnp.ndarray = None  # type: ignore[assignment]  # (h,) torsional spring of each hinge (N m/rad)
     aero: int = static_field(default=int(Aero.PETERS))
+    bar_node: tuple = static_field(default=())  # node of each bar (1 .. n_el)
+    bar_to: tuple = static_field(default=())  # node of the far end of each bar; 0 = the fixed point bar_anchor
+    start: tuple = static_field(default=())  # start node of every element; () = a chain (element i starts at node i)
+    hinge: tuple = static_field(default=())  # elements whose start is hinged to its node
 
     def __post_init__(self):
         n = self.dL.shape[0]
+        for k, shape in (("bar_anchor", (0, 3)), ("bar_arm", (0, 3)), ("bar_k", (0,)), ("hinge_axis", (0, 3)), ("hinge_k", (0,))):
+            if getattr(self, k) is None:
+                object.__setattr__(self, k, jnp.zeros(shape))
         defaults = {"a0": 2 * np.pi, "alpha0": 0.0, "cm0": 0.0, "cd0": 0.0}
         for k, v in defaults.items():
             if getattr(self, k) is None:
@@ -148,7 +161,25 @@ class BeamModel:
 
     @property
     def n_dof(self) -> int:
-        return 12 + self.n_el * self.n_elem_dof
+        return 6 + self.n_el * self.n_elem_dof + 6 * len(self.free_nodes)
+
+    @property
+    def free_nodes(self) -> tuple:
+        """Nodes where no element starts (the free ends), in node order. Node ``j >= 1`` is the end of element ``j - 1``."""
+        if not self.start:
+            return (self.n_el,)
+        starts = set(self.start)
+        return tuple(j for j in range(1, self.n_el + 1) if j not in starts)
+
+    def node_p0(self) -> jnp.ndarray:
+        """Undeformed node positions ``(n_el + 1, 3)`` in frame a."""
+        step = self.dL[:, None] * self.Cab[:, :, 0]
+        if not self.start:
+            return jnp.concatenate([self.root[None], self.root + jnp.cumsum(step, axis=0)])
+        pts = [self.root]
+        for e, s in enumerate(self.start):
+            pts.append(pts[s] + step[e])
+        return jnp.stack(pts)
 
     @property
     def minv(self) -> jnp.ndarray:
@@ -157,10 +188,12 @@ class BeamModel:
     def with_aero(self, aero: Aero | int) -> BeamModel:
         return self.replace(aero=int(aero))
 
-    def with_point_mass(self, s, mass, offset=(0.0, 0.0), inertia=(0.0, 0.0, 0.0)) -> BeamModel:
+    def with_point_mass(self, s, mass, offset=(0.0, 0.0), inertia=(0.0, 0.0, 0.0), exact=False) -> BeamModel:
         """Add a concentrated mass (motor, boom, pod, store) to the element containing arclength ``s``.
 
-        The mass is smeared over that element (consistent with the element's one-point quadrature).
+        The mass is smeared over that element (consistent with the element's one-point quadrature). With
+        ``exact=True`` it is shared between the two elements whose mid-points bracket ``s`` so that its centre of
+        gravity stays at ``s`` whatever the mesh (all in the first or last element beyond their mid-points).
 
         Parameters
         ----------
@@ -173,11 +206,69 @@ class BeamModel:
         edges = jnp.concatenate([jnp.zeros(1), jnp.cumsum(self.dL)])
         e = jnp.clip(jnp.searchsorted(edges, s, side="right") - 1, 0, self.n_el - 1)
         onehot = (jnp.arange(self.n_el) == e).astype(float)  # trace-safe (works inside jit/grad)
+        if exact:
+            mid = jnp.cumsum(self.dL) - 0.5 * self.dL
+            onehot = jax.vmap(lambda col: jnp.interp(s, mid, col))(jnp.eye(self.n_el))
         y, z = offset
         Ixx, Iyy, Izz = inertia
         M = mass_matrix(mass, mass * z**2, mass * y**2, mass * y * z, -y, z)
         M = M + jnp.diag(jnp.array([0.0, 0.0, 0.0, Ixx, Iyy, Izz]))
         return self.replace(mass=self.mass + onehot[:, None, None] * M[None] / self.dL[:, None, None])
+
+    def with_bar(self, node: int, anchor, k, attach=None, to_node: int = 0) -> BeamModel:
+        """Add a pin-ended bar (axial stiffness only) between a node and a fixed point or another node; call again
+        for more bars.
+
+        Parameters
+        ----------
+        node : index of the node that carries the bar, 1 .. n_el (see :meth:`node_arclength`)
+        anchor : (3,) position of the fixed end in frame a (m); None when ``to_node`` is given
+        k : axial stiffness of the bar, ``E A / L`` (N/m)
+        attach : (3,) undeformed position in frame a of the bar's end on the beam, rigidly tied to the node;
+            the node itself by default
+        to_node : node that carries the far end of the bar, in place of a fixed point
+        """
+        assert 1 <= node <= self.n_el and 0 <= to_node <= self.n_el, "the bar must be carried by nodes after the root"
+        p0 = self.node_p0()[node]
+        arm = jnp.zeros(3) if attach is None else jnp.asarray(attach, dtype=float) - p0
+        anchor = jnp.zeros(3) if to_node else anchor
+        return self.replace(
+            bar_node=(*self.bar_node, int(node)),
+            bar_to=(*self.bar_to, int(to_node)),
+            bar_anchor=jnp.concatenate([self.bar_anchor, jnp.asarray(anchor, dtype=float)[None]]),
+            bar_arm=jnp.concatenate([self.bar_arm, arm[None]]),
+            bar_k=jnp.concatenate([self.bar_k, jnp.asarray(k, dtype=float).reshape(1)]),
+        )
+
+    def with_branch(self, other: BeamModel, node: int, hinge_axis=None, hinge_k=0.0) -> BeamModel:
+        """Join another beam to a node: its first element starts at that node and its last node is a new free end.
+
+        The joint is rigid (the two beams keep their angle) unless ``hinge_axis`` is given: the branch then turns
+        about that axis, which is carried by the node, against a torsional spring. Add point masses to each beam
+        before joining. Elements, and so nodes, of ``other`` are numbered after those of this model.
+
+        Parameters
+        ----------
+        other : the beam to join, a chain as built by :func:`straight_wing` or :meth:`Wing.discretize`; its own
+            root position is ignored
+        node : node of this model that carries it, 0 .. n_el (0: clamped at the root)
+        hinge_axis : (3,) hinge axis in frame a, undeformed; None for a rigid joint
+        hinge_k : torsional stiffness of the hinge (N m/rad); 0 for a free hinge
+        """
+        assert 0 <= node <= self.n_el and other.aero == self.aero and not other.start and not other.bar_node
+        n = self.n_el
+        shift = self.node_p0()[node] - self.root
+        cat = lambda a, b: jnp.concatenate([a, b])
+        new = {k: cat(getattr(self, k), getattr(other, k)) for k in ("dL", "Cab", "flex", "mass", "chord", "a", "a0", "alpha0",
+                                                                    "cm0", "cd0", "damping")}
+        new["coord"] = cat(self.coord, other.coord + shift)
+        new["start"] = (*(self.start or range(n)), int(node), *range(n + 1, n + other.n_el))
+        if hinge_axis is not None:
+            axis = jnp.asarray(hinge_axis, dtype=float)
+            new["hinge"] = (*self.hinge, n)
+            new["hinge_axis"] = cat(self.hinge_axis, (axis / jnp.linalg.norm(axis))[None])
+            new["hinge_k"] = cat(self.hinge_k, jnp.asarray(hinge_k, dtype=float).reshape(1))
+        return self.replace(**new)
 
     def node_arclength(self) -> np.ndarray:
         return np.concatenate([[0.0], np.cumsum(np.asarray(self.dL))])
