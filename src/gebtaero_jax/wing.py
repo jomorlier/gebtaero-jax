@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import aerodynamics
 from ._pytree import pytree_dataclass, static_field
 from .cross_section import CrossSection, mass_matrix
 
@@ -129,7 +130,14 @@ class BeamModel:
     bar_k: jnp.ndarray = None  # type: ignore[assignment]  # (m,) axial stiffness E A / L (N/m)
     hinge_axis: jnp.ndarray = None  # type: ignore[assignment]  # (h,3) hinge axes, undeformed, frame a
     hinge_k: jnp.ndarray = None  # type: ignore[assignment]  # (h,) torsional spring of each hinge (N m/rad)
+    flap_c: jnp.ndarray = None  # type: ignore[assignment]  # (n,) flap hinge from mid-chord, semi-chords; 1 = no flap
+    flap_S: jnp.ndarray = None  # type: ignore[assignment]  # (n,) flap static moment about its hinge per span (kg)
+    flap_I: jnp.ndarray = None  # type: ignore[assignment]  # (n,) flap moment of inertia about its hinge per span (kg m)
+    polar_coef: jnp.ndarray = None  # type: ignore[assignment]  # (p,3,n_alpha,n_re) B-spline coefficients of cl, cd, cm
+    polar_grid: jnp.ndarray = None  # type: ignore[assignment]  # (2,2) first value and step of alpha (rad), log10 Re
     aero: int = static_field(default=int(Aero.PETERS))
+    flap_id: tuple = static_field(default=())  # flap of every element, -1 for none; () = no flaps
+    polar_id: tuple = static_field(default=())  # table of every element, -1 for none; () = no tables
     bar_node: tuple = static_field(default=())  # node of each bar (1 .. n_el)
     bar_to: tuple = static_field(default=())  # node of the far end of each bar; 0 = the fixed point bar_anchor
     start: tuple = static_field(default=())  # start node of every element; () = a chain (element i starts at node i)
@@ -140,7 +148,7 @@ class BeamModel:
         for k, shape in (("bar_anchor", (0, 3)), ("bar_arm", (0, 3)), ("bar_k", (0,)), ("hinge_axis", (0, 3)), ("hinge_k", (0,))):
             if getattr(self, k) is None:
                 object.__setattr__(self, k, jnp.zeros(shape))
-        defaults = {"a0": 2 * np.pi, "alpha0": 0.0, "cm0": 0.0, "cd0": 0.0}
+        defaults = {"a0": 2 * np.pi, "alpha0": 0.0, "cm0": 0.0, "cd0": 0.0, "flap_c": 1.0, "flap_S": 0.0, "flap_I": 0.0}
         for k, v in defaults.items():
             if getattr(self, k) is None:
                 object.__setattr__(self, k, jnp.full((n,), v))
@@ -154,6 +162,14 @@ class BeamModel:
     @property
     def n_states(self) -> int:
         return N_AERO_STATES.get(Aero(self.aero), 0)
+
+    @property
+    def n_flaps(self) -> int:
+        return max(self.flap_id, default=-1) + 1
+
+    @property
+    def n_polars(self) -> int:
+        return 0 if self.polar_coef is None else int(self.polar_coef.shape[0])
 
     @property
     def n_elem_dof(self) -> int:
@@ -240,6 +256,57 @@ class BeamModel:
             bar_k=jnp.concatenate([self.bar_k, jnp.asarray(k, dtype=float).reshape(1)]),
         )
 
+    def with_flap(self, elements, c, S=0.0, I=0.0) -> BeamModel:
+        """Add a trailing-edge flap on the given elements; call again for more flaps (numbered 0, 1, ... in call
+        order). Flap ``k`` moves with ``FlightCondition.flap[k]`` = (angle, rate, acceleration), positive trailing
+        edge down. Its mass must already be in the cross-section mass; ``S`` and ``I`` add the inertia of its
+        rotation (Theodorsen 1935, NACA Rep. 496, p. 9). Strip loads: quasi-steady and Peters models only.
+
+        Parameters
+        ----------
+        elements : indices of the elements that carry the flap (e.g. those whose mid-points lie in a span range)
+        c : hinge position from mid-chord in semi-chords, positive aft (``1 - 2 E`` for a flap of chord ratio E)
+        S : static moment of the flap about its hinge per unit span (kg), positive with its mass aft of the hinge
+        I : moment of inertia of the flap about its hinge per unit span (kg m)
+        """
+        ids = list(self.flap_id or (-1,) * self.n_el)
+        e = np.asarray(elements, dtype=int)
+        assert len(e) and all(ids[i] < 0 for i in e), "a flap needs elements, each with one flap at most"
+        for i in e:
+            ids[i] = self.n_flaps
+        put = lambda arr, v: arr.at[e].set(v)
+        return self.replace(flap_id=tuple(ids), flap_c=put(self.flap_c, c), flap_S=put(self.flap_S, S),
+                            flap_I=put(self.flap_I, I))
+
+    def with_polar(self, elements, alpha, log10_re, cl, cd, cm) -> BeamModel:
+        """Read the steady loads of the given elements from tables of section lift, drag and quarter-chord moment
+        coefficients; call again for other airfoils, on the same grid (tables numbered 0, 1, ... in call order).
+
+        The tables ``(n_alpha, n_re)`` are read through their quintic B-spline at the strip angle less ``alpha0`` and
+        the strip Reynolds number (``FlightCondition.viscosity``). Steady model only; ``a0``, ``cd0`` and ``cm0`` of
+        these elements are unused and no Prandtl-Glauert factor is applied (the table holds its own Mach number).
+        Angles and Reynolds numbers are clipped two steps inside the edges of the grids, which need six points each.
+
+        Parameters
+        ----------
+        elements : indices of the elements that carry this airfoil
+        alpha : uniform grid of angle of attack (rad)
+        log10_re : uniform grid of log10 of the Reynolds number
+        cl, cd, cm : coefficient tables
+        """
+        grid = np.array([[g[0], (g[-1] - g[0]) / (len(g) - 1)] for g in (np.asarray(alpha, float), np.asarray(log10_re, float))])
+        assert all(np.allclose(np.diff(g), d) for g, d in zip((alpha, log10_re), grid[:, 1])), "uniform grids only"
+        coef = aerodynamics.polar_spline(cl, cd, cm)[None]
+        assert min(coef.shape[2:]) > aerodynamics.POLAR_DEGREE, "each grid needs POLAR_DEGREE + 1 points"
+        if self.polar_coef is not None:
+            assert np.allclose(grid, self.polar_grid) and coef.shape[1:] == self.polar_coef.shape[1:], "one grid per model"
+            coef = np.concatenate([self.polar_coef, coef])
+        ids, e = list(self.polar_id or (-1,) * self.n_el), [int(i) for i in elements]
+        assert all(ids[i] < 0 for i in e), "an element reads one table at most"
+        for i in e:
+            ids[i] = self.n_polars
+        return self.replace(polar_id=tuple(ids), polar_coef=jnp.asarray(coef), polar_grid=jnp.asarray(grid))
+
     def with_branch(self, other: BeamModel, node: int, hinge_axis=None, hinge_k=0.0) -> BeamModel:
         """Join another beam to a node: its first element starts at that node and its last node is a new free end.
 
@@ -260,8 +327,17 @@ class BeamModel:
         shift = self.node_p0()[node] - self.root
         cat = lambda a, b: jnp.concatenate([a, b])
         new = {k: cat(getattr(self, k), getattr(other, k)) for k in ("dL", "Cab", "flex", "mass", "chord", "a", "a0", "alpha0",
-                                                                    "cm0", "cd0", "damping")}
+                                                                    "cm0", "cd0", "damping", "flap_c", "flap_S", "flap_I")}
         new["coord"] = cat(self.coord, other.coord + shift)
+        after = lambda mine, its, count: (*(mine or (-1,) * n), *(i + count if i >= 0 else -1 for i in (its or (-1,) * other.n_el)))
+        if self.flap_id or other.flap_id:  # the branch's flaps are numbered after these
+            new["flap_id"] = after(self.flap_id, other.flap_id, self.n_flaps)
+        if self.polar_id or other.polar_id:  # and its tables, on the same grid
+            new["polar_id"] = after(self.polar_id, other.polar_id, self.n_polars)
+            both = [m for m in (self, other) if m.polar_id]
+            assert len(both) == 1 or np.allclose(self.polar_grid, other.polar_grid), "one grid per model"
+            new["polar_coef"] = jnp.concatenate([m.polar_coef for m in both])
+            new["polar_grid"] = both[0].polar_grid
         new["start"] = (*(self.start or range(n)), int(node), *range(n + 1, n + other.n_el))
         if hinge_axis is not None:
             axis = jnp.asarray(hinge_axis, dtype=float)

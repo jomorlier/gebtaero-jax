@@ -21,6 +21,7 @@ from .beam import (  # noqa: E402
     bar_forces,
     convert_state,
     element_end_loads,
+    flap_input_matrices,
     free_ends,
     hinge_angles,
     node_displacements,
@@ -28,6 +29,7 @@ from .beam import (  # noqa: E402
     peters_matrices,
     residual,
     split_state,
+    strip_coefficients,
     tangent_matrices,
 )
 from .coupled import CoupledModel  # noqa: E402
@@ -64,7 +66,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "aerodynamics", "coupled", "integrators", "plotting", "rotations", "section", "tracking", "CoupledModel",
-    "Aero", "bar_forces", "BeamModel", "convert_state", "element_end_loads", "free_ends", "hinge_angles",
+    "Aero", "bar_forces", "BeamModel", "convert_state", "element_end_loads", "flap_input_matrices", "free_ends", "hinge_angles",
     "CriticalPoint", "CrossSection", "FlightCondition", "Frame",
     "IsoMaterial", "Laminate", "ModalResult", "ModeSweep", "OrthoMaterial", "Ply",
     "TimeHistory", "Wing", "WingSection", "critical_speeds", "divergence_speed",
@@ -72,5 +74,5 @@ __all__ = [
     "flutter_speed_and_grad", "lift_force", "mass_matrix", "modal_analysis", "mode_shape",
     "mode_sweep", "node_displacements", "node_positions", "peters_matrices", "read_dat",
     "residual", "root_loads", "simulate", "solve_static", "split_state", "static_outputs",
-    "straight_wing", "tangent_matrices", "tip_displacement", "tip_twist",
+    "straight_wing", "strip_coefficients", "tangent_matrices", "tip_displacement", "tip_twist",
 ]

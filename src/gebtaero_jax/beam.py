@@ -57,6 +57,11 @@ class FlightCondition:
         row is the tip. None for no such loads
     load_factor : multiplies gravity, air density and applied loads (continuation)
     speed_of_sound : enables the Prandtl-Glauert correction when > 0
+    flap : ``(n_flaps, 3)`` angle (rad), rate (rad/s) and acceleration (rad/s^2) of each flap of
+        :meth:`BeamModel.with_flap`, positive trailing edge down; None for all zero. Not read by a model without
+        flaps
+    viscosity : dynamic viscosity of the air (Pa s), for the Reynolds number of the tables of
+        :meth:`BeamModel.with_polar`
     tip_follower : if True the tip loads are follower loads given in the tip
         cross-section frame
     """
@@ -77,6 +82,8 @@ class FlightCondition:
     node_moment: jnp.ndarray = None  # type: ignore[assignment]
     load_factor: float = 1.0
     speed_of_sound: float = 0.0
+    flap: jnp.ndarray = None  # type: ignore[assignment]
+    viscosity: float = None  # type: ignore[assignment]
     tip_follower: bool = static_field(default=False)
 
     def __post_init__(self):
@@ -110,14 +117,39 @@ def _unit(v):
     return jnp.where(n2 > 0, v / jnp.sqrt(jnp.where(n2 > 0, n2, 1.0)), 0.0)
 
 
-def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
+def _strip_axes(CTCab, xflow):
+    """Lift and moment directions and angle of attack of a strip with deformed section axes ``CTCab``."""
+    xB, yB = CTCab[:, 0], CTCab[:, 1]
+    d_lift = _unit(jnp.cross(xB, xflow))
+    d_mom = _unit(jnp.cross(xflow, d_lift))
+    return d_lift, d_mom, jnp.arcsin(jnp.clip(jnp.dot(yB, d_lift), -1.0, 1.0))
+
+
+def _element_data(model: BeamModel, flight: FlightCondition):
+    """Per-element arrays for :func:`element_residual`, the flap motion of each element last."""
+    el = (
+        model.dL, model.Cab, model.coord, model.flex, model.minv, model.mass, model.chord, model.a,
+        model.a0, model.alpha0, model.cm0, model.cd0, model.damping, model.flap_c, model.flap_S, model.flap_I,
+        jnp.asarray(model.polar_id or (-1,) * model.n_el),
+    )
+    if not model.flap_id or flight.flap is None:
+        return (*el, jnp.zeros((model.n_el, 3)))
+    flap, ids = jnp.asarray(flight.flap), jnp.asarray(model.flap_id)
+    if flap.shape != (model.n_flaps, 3):
+        raise ValueError(f"FlightCondition.flap has shape {flap.shape}, this model needs ({model.n_flaps}, 3)")
+    return (*el, flap[jnp.maximum(ids, 0)] * (ids >= 0)[:, None])
+
+
+def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int, flaps: bool = False, polar=None):
     """Residual of one element.
 
     Returns ``(left, right, internal)``: the 12 equations attached to the
     element's start node, the 12 attached to its end node, and the
     ``6 + ns`` element-internal equations (kinematics and inflow dynamics).
+    ``polar``: the model's ``(polar_coef, polar_grid)``, None without tables.
     """
-    dL, Cab, coord, flex, minv, mass, chord, a, a0, alpha0, cm0, cd0, damp = el
+    dL, Cab, coord, flex, minv, mass, chord, a, a0, alpha0, cm0, cd0, damp, fc, fS, fI, pid, flap = el
+    flap_c, flap = (fc, flap) if flaps else (1.0, None)
     hL = 0.5 * dL
     u, th, F, M, P, H = (xe[3 * i : 3 * i + 3] for i in range(6))
     ud, thd = xed[0:3], xed[3:6]
@@ -164,6 +196,9 @@ def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
     f_g = hL * mu * g * fl.gravity_axis
     f_ext = f_ext + f_g
     m_ext = m_ext + jnp.cross(r_cg, f_g)
+    if flaps:  # flap rotation inertia (Theodorsen 1935, h and alpha equations p. 9): up S dd, nose up -(I + b (c - a) S) dd
+        f_ext = f_ext + hL * fS * flap[2] * CTCab[:, 2]
+        m_ext = m_ext - hL * (fI + 0.5 * chord * (fc - a) * fS) * flap[2] * CTCab[:, 0]
 
     internal_aero = jnp.zeros((ns,))
     if aero != Aero.NONE:
@@ -171,10 +206,7 @@ def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
         U = fl.velocity
         b = 0.5 * chord
         xflow = fl.flow_direction
-        xB, yB = CTCab[:, 0], CTCab[:, 1]
-        d_lift = _unit(jnp.cross(xB, xflow))
-        d_mom = _unit(jnp.cross(xflow, d_lift))
-        alpha = jnp.arcsin(jnp.clip(jnp.dot(yB, d_lift), -1.0, 1.0))
+        d_lift, d_mom, alpha = _strip_axes(CTCab, xflow)
         # section kinematics in Aeroelasticity.jl notation (u, v, omega, vdot, omegadot)
         omega = jnp.dot(CTCab @ Om, d_mom)
         hd = -jnp.dot(CTCab @ V, d_lift)
@@ -188,8 +220,14 @@ def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
             N, Mo = aerodynamics.legacy_quasisteady_loads(a, b, rho, U, v, omega)
         elif aero == Aero.STEADY:
             N, Mo = aerodynamics.steady_loads(a, b, a0, alpha0, cm0, rho, beta, U, v)
+            if polar is not None:  # tables: section coefficients at the strip angle and Reynolds number
+                Us = jnp.where(U > 0, U, 1.0)
+                cl, cd, cm = aerodynamics.polar_coefficients(*polar, v / Us - alpha0, fl.rho * Us * chord / fl.viscosity,
+                                                             jnp.maximum(pid, 0))
+                Np, Mp = aerodynamics.polar_loads(a, b, cl, cm, rho, U)
+                N, Mo, cd0 = jnp.where(pid >= 0, Np, N), jnp.where(pid >= 0, Mp, Mo), jnp.where(pid >= 0, cd, cd0)
         elif aero == Aero.QUASI_STEADY_ADDED_MASS:
-            N, Mo = aerodynamics.quasisteady_loads(a, b, a0, alpha0, cm0, rho, beta, U, v, omega, vd, omegad)
+            N, Mo = aerodynamics.quasisteady_loads(a, b, a0, alpha0, cm0, rho, beta, U, v, omega, vd, omegad, flap_c, flap)
         elif aero == Aero.WAGNER:
             lam, lamd = xe[18 : 18 + ns], xed[18 : 18 + ns]
             N, Mo = aerodynamics.wagner_loads(a, b, a0, alpha0, cm0, rho, beta, U, v, omega, vd, omegad, lam)
@@ -197,8 +235,8 @@ def element_residual(xe, xed, el, fl: FlightCondition, aero: int, ns: int):
         else:  # PETERS
             A, bv, cv = _PETERS
             lam, lamd = xe[18 : 18 + ns], xed[18 : 18 + ns]
-            N, Mo = aerodynamics.peters_loads(a, b, a0, alpha0, cm0, rho, beta, bv, U, v, omega, vd, omegad, lam)
-            internal_aero = aerodynamics.peters_residual(A, cv, a, b, U, omega, vd, omegad, lam, lamd)
+            N, Mo = aerodynamics.peters_loads(a, b, a0, alpha0, cm0, rho, beta, bv, U, v, omega, vd, omegad, lam, flap_c, flap)
+            internal_aero = aerodynamics.peters_residual(A, cv, a, b, U, omega, vd, omegad, lam, lamd, flap_c, flap)
         D = aerodynamics.drag_per_span(b, rho, U, cd0)
         f_ext = f_ext + hL * (N * d_lift - D * xflow)
         m_ext = m_ext + hL * Mo * d_mom
@@ -275,17 +313,22 @@ def _node_equations(model: BeamModel, x, L, R, load, Ft, Mt):
     return jnp.concatenate(rows)
 
 
+def _element_fn(model: BeamModel, flight: FlightCondition):
+    """:func:`element_residual` for this model, after checking its options against the aero model."""
+    aero = Aero(model.aero)
+    if model.flap_id and aero not in (Aero.NONE, Aero.QUASI_STEADY_ADDED_MASS, Aero.PETERS):
+        raise ValueError("flap loads are implemented for the quasi-steady and Peters models only")
+    if model.polar_id and aero != Aero.NONE and (aero != Aero.STEADY or flight.viscosity is None):
+        raise ValueError("tables need the steady model and FlightCondition.viscosity")
+    polar = (model.polar_coef, model.polar_grid) if model.polar_id else None
+    return partial(element_residual, aero=model.aero, ns=model.n_states, flaps=bool(model.flap_id), polar=polar)
+
+
 def residual(x: jnp.ndarray, xdot: jnp.ndarray, model: BeamModel, flight: FlightCondition) -> jnp.ndarray:
     """Full aeroelastic residual ``R(x, xdot)`` (root clamped; loads at the nodes, bars, branches and hinges)."""
-    ns = model.n_states
     root, E, tip = split_state(model, x)
     _, Ed, _ = split_state(model, xdot)
-    el = (
-        model.dL, model.Cab, model.coord, model.flex, model.minv, model.mass, model.chord, model.a,
-        model.a0, model.alpha0, model.cm0, model.cd0, model.damping,
-    )
-    elem = partial(element_residual, aero=model.aero, ns=ns)
-    L, R, I = jax.vmap(elem, in_axes=(0, 0, 0, None))(E, Ed, el, flight)
+    L, R, I = jax.vmap(_element_fn(model, flight), in_axes=(0, 0, 0, None))(E, Ed, _element_data(model, flight), flight)
 
     lf = flight.load_factor
     Ft, Mt = lf * flight.tip_force, lf * flight.tip_moment
@@ -317,6 +360,11 @@ def residual(x: jnp.ndarray, xdot: jnp.ndarray, model: BeamModel, flight: Flight
     return jnp.concatenate([eq_root, eq_mid.ravel(), eq_tip, I.ravel()])
 
 
+def _deformed_axes(model: BeamModel, E):
+    """Deformed section axes of every element (frame a)."""
+    return jax.vmap(lambda xe, Cab: rotation_rodrigues(xe[3:6]) @ Cab)(E, model.Cab)
+
+
 def element_end_loads(model: BeamModel, x: jnp.ndarray, flight: FlightCondition):
     """Force and moment carried across the start and the end of every element of a static solution: the resultant of
     the loads beyond that end, towards the free ends, the moment taken about that end.
@@ -325,17 +373,36 @@ def element_end_loads(model: BeamModel, x: jnp.ndarray, flight: FlightCondition)
     (``x_b`` along the beam: F1 axial, M1 torsion). These are the end terms of the element equations, so at every node
     the incoming end balances the outgoing starts and the node loads.
     """
-    ns = model.n_states
     _, E, _ = split_state(model, x)
-    el = (
-        model.dL, model.Cab, model.coord, model.flex, model.minv, model.mass, model.chord, model.a,
-        model.a0, model.alpha0, model.cm0, model.cd0, model.damping,
-    )
-    elem = partial(element_residual, aero=model.aero, ns=ns)
-    L, R, _ = jax.vmap(elem, in_axes=(0, 0, 0, None))(E, jnp.zeros_like(E), el, flight)
-    C = jax.vmap(lambda xe, Cab: rotation_rodrigues(xe[3:6]) @ Cab)(E, model.Cab)  # deformed section axes, frame a
+    L, R, _ = jax.vmap(_element_fn(model, flight), in_axes=(0, 0, 0, None))(E, jnp.zeros_like(E), _element_data(model, flight), flight)
+    C = _deformed_axes(model, E)
     local = jax.vmap(lambda c, v: jnp.concatenate([c.T @ v[:3], c.T @ v[3:6]]))
     return local(C, L[:, :6]), local(C, -R[:, :6])
+
+
+def strip_coefficients(model: BeamModel, x: jnp.ndarray, flight: FlightCondition):
+    """Angle of attack less ``alpha0`` (rad), Reynolds number (NaN without ``viscosity``) and steady section
+    coefficients of every strip at a steady state: ``(alpha, re, cl, cd, cm)``, each ``(n_el,)``. The angle is the one
+    the steady model reads: that of the section to the flow, less the velocity of the strip along its lift direction /
+    ``velocity`` (frame motion ``omega_a``, ``v_a``). Coefficients from the tables where the model has them, else
+    ``a0 alpha``, ``cd0`` and ``cm0`` (lift and moment divided by the Prandtl-Glauert factor). Flap loads are not
+    included."""
+    _, E, _ = split_state(model, x)
+    C = _deformed_axes(model, E)
+    d_lift, _, alpha = jax.vmap(_strip_axes, in_axes=(0, None))(C, flight.flow_direction)
+    V = jnp.einsum("eij,ej->ei", model.minv[:, :3], E[:, 12:18])  # strip velocity, section axes
+    v = flight.velocity * alpha - jnp.einsum("eij,ej,ei->e", C, V, d_lift)  # as element_residual
+    alpha = v / jnp.where(flight.velocity > 0, flight.velocity, 1.0) - model.alpha0
+    re = flight.rho * flight.velocity * model.chord / (jnp.nan if flight.viscosity is None else flight.viscosity)
+    beta = aerodynamics.prandtl_glauert(flight.velocity, flight.speed_of_sound)
+    c = jnp.stack([model.a0 * alpha / beta, model.cd0, model.cm0 / beta], axis=1)
+    if model.polar_id:
+        if flight.viscosity is None:
+            raise ValueError("tables need FlightCondition.viscosity")
+        pid = jnp.asarray(model.polar_id)
+        read = jax.vmap(aerodynamics.polar_coefficients, in_axes=(None, None, 0, 0, 0))
+        c = jnp.where((pid >= 0)[:, None], read(model.polar_coef, model.polar_grid, alpha, re, jnp.maximum(pid, 0)), c)
+    return alpha, re, c[:, 0], c[:, 1], c[:, 2]
 
 
 def tangent_matrices(x: jnp.ndarray, model: BeamModel, flight: FlightCondition):
@@ -344,6 +411,18 @@ def tangent_matrices(x: jnp.ndarray, model: BeamModel, flight: FlightCondition):
     K = jax.jacfwd(residual, argnums=0)(x, xd, model, flight)
     M = jax.jacfwd(residual, argnums=1)(x, xd, model, flight)
     return K, M
+
+
+def flap_input_matrices(x: jnp.ndarray, model: BeamModel, flight: FlightCondition):
+    """Derivatives of the residual about a steady state with respect to the flap angles, rates and accelerations.
+
+    Returns ``(B0, B1, B2)``, each ``(n_dof, n_flaps)``: ``K dx + M dxdot + B0 delta + B1 delta_dot + B2 delta_ddot = 0``.
+    """
+    if not model.n_flaps:
+        return (jnp.zeros((model.n_dof, 0)),) * 3
+    f0 = jnp.zeros((model.n_flaps, 3)) if flight.flap is None else jnp.asarray(flight.flap)
+    J = jax.jacfwd(lambda f: residual(x, jnp.zeros_like(x), model, flight.replace(flap=f)))(f0)
+    return J[:, :, 0], J[:, :, 1], J[:, :, 2]
 
 
 def zero_state(model: BeamModel) -> jnp.ndarray:
